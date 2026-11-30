@@ -8,7 +8,7 @@
 
 | 进程 | 端口 | 说明 |
 |---|---|---|
-| `gateway` | 8000 (HTTP/1.1) | FastAPI 网关：`POST /docs`、`GET /gateway/stats`、`GET /gateway/overview`、`POST /gateway/reset` |
+| `gateway` | 8000 (HTTP/1.1) | FastAPI 网关：`POST /docs`、`GET /gateway/stats`、`GET /gateway/overview`、`POST /gateway/reset`、`POST /gateway/probe`、`GET /gateway/probes` |
 | `receiver-old` | 9001 (h2c) / 19001 (控制) | 旧接收端：归档 + 演练控制 |
 | `receiver-new` | 9002 (h2c) / 19002 (控制) | 新接收端：归档 + 演练控制 |
 
@@ -27,6 +27,12 @@ scripts/run_local.sh
 
 ```bash
 python3 scripts/demo_drill.py
+```
+
+跑诊断探测演示（旧连接排水 + ACK 晚到两幕）：
+
+```bash
+python3 scripts/demo_probe.py
 ```
 
 跑测试（标准库 unittest，进程内起全部组件）：
@@ -68,17 +74,54 @@ python3 -m unittest discover -s tests -v
   最后一次允许的发送完成（发往最终端或重发已完成）/ 判定 unknown。
 - `GET /gateway/stats` 的 `staging` 字段给出当前字节、**峰值字节**与上限。
 
+## 诊断探测（PING）
+
+拿到某个等回执诊断包的上传流水号（`seq`，见 `GET /gateway/stats` 的
+`packages`）后，可让它所等回执的那条连接实测一次往返：
+
+```http
+POST /gateway/probe
+{"upload_seq": 1, "timeout_ms": 2000}
+```
+
+- 探测对象是**该包真正在等回执的连接**，而非当前活动端。旧连接收到
+  GOAWAY 后，流号 ≤ last 的包仍在旧连接上等回执，此时探测就在旧连接上
+  实发 HTTP/2 PING，并照常报告 `endpoint` 与包自身的 `stream_id`。
+- 每次返回 `endpoint`、`stream_id`、`upload_seq`；收到本次 ACK 时给
+  `outcome=ack` 与 `rtt_ms`；超时给 `outcome=timeout`（`rtt_ms=null`）；
+  中途断开给 `outcome=disconnected`。
+- 同一连接已有探测在飞时返回 **409 `probe_busy`**（含占用连接与流号）；
+  不同连接互不影响。
+- 超时后可立即重试。每一轮用独立的 8 字节 PING payload 关联 ACK，上一轮
+  迟到的 ACK 记为上一轮的 `late_acks_after_timeout`，**绝不算给下一轮**。
+- 探测与上传结论相互独立：探测成功不代表回执已到，探测超时也不改变上传
+  的 `archived/unknown` 结果。
+- `upload_seq` 不存在返回 404；该包已不在任何连接上等回执（已归档 /
+  unknown）返回 409；连接已关闭或不可用返回 409 `probe_unavailable`。
+- `GET /gateway/probes` 返回探测账本（每轮结果与迟到 ACK 归因）；各连接
+  在 `GET /gateway/stats` 的 `connections[].probe` 里显示进行中的探测。
+
 ## 接收端演练控制（HTTP/1.1 控制口）
 
 ```
 POST /control/withhold   {"enabled": true|false}  暂扣/停止暂扣回执（归档照常）
 POST /control/release                             放出全部暂扣回执
+POST /control/ping/hold  {"enabled": true, "mode": "next"|"all"}
+       暂扣下一枚（next，缺省）或之后的每一枚（all）PING ACK
+POST /control/ping/release-one                    逐枚放出最早暂扣的 PING ACK
+POST /control/ping/release                        放出全部暂扣 PING ACK
 POST /control/goaway     {"last_stream_id": n|null}
        每条活动连接发一次 GOAWAY；缺省 last_stream_id = 该连接最后处理的流号
 POST /control/disconnect                          立即断掉全部连接（RST）
 POST /control/reset                               清空归档与演练状态
 GET  /stats                                       各包归档次数 + 正文 SHA-256
+                                                   + PING ACK 暂扣状态
 ```
+
+暂扣 PING ACK 只拦下连接级 PING ACK 帧：归档回执、WINDOW_UPDATE 及其余
+帧照常即时收发。`/control/ping/hold` 每次 arm 后按 `mode` 决定拦几枚；
+`release-one` 从最早暂扣的那枚开始逐枚放出。`GET /stats` 的
+`ping_ack_drill` 给出是否 armed、当前暂扣数、累计暂扣/放出数。
 
 接收端归档是串行处理队列，`ARCHIVE_PROCESS_DELAY_MS` 可给每项加延迟，
 让 GOAWAY 演练自然形成"已处理 / 未处理"分流（compose 中旧端为 150ms）。
@@ -94,7 +137,8 @@ GOAWAY 后流号 > last 的流即使到达也**不予归档**（由网关重发�
 ## 环境变量
 
 网关：`ENDPOINTS=name@host:port,...`、`CONTROL_URLS=name=url,...`、
-`STAGING_CAP_BYTES`（默认 65536）、`MAX_DOC_BYTES`（默认 8192）、`PORT`。
+`STAGING_CAP_BYTES`（默认 65536）、`MAX_DOC_BYTES`（默认 8192）、
+`PROBE_TIMEOUT_MS`（探测默认超时，默认 2000）、`PORT`。
 
 接收端：`RECEIVER_NAME`、`DATA_PORT`、`CONTROL_PORT`、
 `ARCHIVE_PROCESS_DELAY_MS`。
@@ -109,3 +153,7 @@ GOAWAY 后流号 > last 的流即使到达也**不予归档**（由网关重发�
   > last 的流。
 - 故障转移与暂存账本在 `gateway/core.py`，全部规则集中在
   `on_goaway` / `on_disconnect` / `_release`。
+- 探测在 `H2ClientConnection.start_probe` 发 PING、`_on_ping_ack` 按
+  payload 关联；核心侧 `GatewayCore.probe` 用包账本定位连接并做超时/取消
+  与迟到 ACK 归因。接收端在写出口 `_write_out` 里用 `split_ping_acks`
+  按帧剥离 PING ACK 暂扣，不动 h2 状态机、不影响其余帧。

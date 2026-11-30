@@ -24,9 +24,17 @@ import json
 import logging
 from dataclasses import dataclass, field
 
-from .h2client import H2ClientConnection
+from .h2client import (H2ClientConnection, ProbeBusy, ProbeUnavailable)
 
 log = logging.getLogger("gateway.core")
+
+
+class ProbeNotFound(LookupError):
+    """No upload ledger entry for the given sequence number."""
+
+
+class ProbeNotWaiting(RuntimeError):
+    """The package is not awaiting a receipt on any connection."""
 
 
 @dataclass
@@ -85,6 +93,13 @@ class GatewayCore:
         self._seq = 0
         self.exhausted = False
 
+        # Diagnostics are deliberately independent of uploads: their own
+        # ledger (GET /gateway/probes), reset only by an explicit reset.
+        self.probes: dict[int, dict] = {}
+        self._probe_seq = 0
+        self._probe_tokens: dict[bytes, int] = {}  # PING payload -> round
+        self._stale_acks_total = 0
+
     # ------------------------------------------------------------ lifecycle
     async def start(self):
         await self._connect_current()
@@ -124,6 +139,10 @@ class GatewayCore:
         self.exhausted = False
         self.records.clear()
         self._seq = 0
+        self.probes.clear()
+        self._probe_seq = 0
+        self._probe_tokens.clear()
+        self._stale_acks_total = 0
         self.staged_bytes = 0
         self.peak_bytes = 0
         async with self._cond:
@@ -275,6 +294,8 @@ class GatewayCore:
 
     def on_disconnect(self, conn: H2ClientConnection):
         conn.closed = True
+        # A probe waiting on this connection can never see its ACK now.
+        conn.fail_probe(f"connection to {conn.endpoint_name} lost")
         for sid, rec in list(conn.streams.items()):
             # Connection lost and no receipt: archive result is unknown.
             self._resolve_unknown(
@@ -285,6 +306,100 @@ class GatewayCore:
             self._active_ready.clear()
             if self._failover_task is None or self._failover_task.done():
                 self._failover_task = asyncio.create_task(self._failover())
+
+    # --------------------------------------------------------------- probe
+    async def probe(self, seq: int, timeout: float) -> dict:
+        """PING the connection that is carrying the package's awaited receipt.
+
+        The connection is chosen from the package ledger, not from the
+        current active endpoint: after a GOAWAY the package may still be
+        waiting for its receipt on the old (draining) connection, and that
+        is the connection the operator wants measured.
+        """
+        rec = self.records.get(seq)
+        if rec is None:
+            raise ProbeNotFound(f"unknown upload seq {seq}")
+        if rec.state != "inflight" or rec.conn is None \
+                or rec.conn.closed or rec.conn.streams.get(rec.stream_id) is not rec:
+            raise ProbeNotWaiting(
+                f"upload seq {seq} (id {rec.doc_id}) is not awaiting a receipt "
+                f"on any connection (state={rec.state})")
+        conn = rec.conn
+        if conn.probe is not None and not conn.probe.future.done():
+            raise ProbeBusy(conn.endpoint_name, conn.probe.stream_id)
+
+        self._probe_seq += 1
+        token_round = self._probe_seq
+        try:
+            probe = await conn.start_probe(rec.stream_id)
+        except ProbeUnavailable:
+            # Keep the numbering gap (no ledger entry was written) so a
+            # failed start never looks like a completed round.
+            raise
+        self._probe_tokens[probe.token] = token_round
+        if len(self._probe_tokens) > 4096:
+            # Keep token attribution bounded; older rounds fall into the
+            # generic "unattributed stale ACK" bucket.
+            for token in list(self._probe_tokens)[:-2048]:
+                del self._probe_tokens[token]
+        entry = {
+            "probe": token_round,
+            "upload_seq": seq,
+            "id": rec.doc_id,
+            "endpoint": conn.endpoint_name,
+            "stream_id": rec.stream_id,
+            "outcome": None,
+            "rtt_ms": None,
+            "note": None,
+            "late_acks_after_timeout": 0,
+        }
+        # Register only after the PING went out, so a busy connection never
+        # leaves a dangling ledger entry.
+        self.probes[token_round] = entry
+        try:
+            outcome = await asyncio.wait_for(asyncio.shield(probe.future),
+                                             timeout)
+        except asyncio.TimeoutError:
+            conn.clear_probe(probe)
+            outcome = {"outcome": "timeout", "rtt_ms": None,
+                       "note": f"no PING ACK within {timeout * 1000:.0f} ms"}
+            if not probe.future.done():
+                # This round is over; a late ACK carrying this token must
+                # never be counted for a later round.
+                probe.future.cancel()
+        except asyncio.CancelledError:
+            # The caller went away (HTTP client disconnected / shutdown).
+            # Free the connection for the next probe and let a late ACK be
+            # attributed to this round, never to a future one.
+            conn.clear_probe(probe)
+            entry.update(outcome="cancelled", note="caller cancelled")
+            if not probe.future.done():
+                probe.future.cancel()
+            raise
+        entry.update(outcome)
+        entry["endpoint"] = probe.endpoint_name
+        entry["stream_id"] = probe.stream_id
+        log.info("probe %d seq=%d endpoint=%s stream=%d outcome=%s rtt=%s",
+                 token_round, seq, entry["endpoint"], entry["stream_id"],
+                 entry["outcome"], entry["rtt_ms"])
+        return dict(entry)
+
+    def on_stale_ping_ack(self, conn: H2ClientConnection, ping_data: bytes):
+        """Record a late ACK against the round it timed out in (if known).
+
+        It must not be counted for the current round; recording it on the
+        earlier round makes the mis-attribution auditable.
+        """
+        self._stale_acks_total += 1
+        round_no = self._probe_tokens.get(ping_data)
+        if round_no is not None:
+            entry = self.probes.get(round_no)
+            if entry is not None:
+                entry["late_acks_after_timeout"] = \
+                    entry.get("late_acks_after_timeout", 0) + 1
+
+    def probe_results(self) -> dict:
+        return {str(k): dict(v) for k, v in self.probes.items()}
 
     # -------------------------------------------------------------- resolve
     def _resolve_unknown(self, rec: PackageRecord, note: str):

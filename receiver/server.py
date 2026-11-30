@@ -9,6 +9,10 @@ Data port (h2c, prior knowledge):
 Control app (HTTP/1.1, separate port):
   POST /control/withhold   {"enabled": bool}   hold / stop holding receipts
   POST /control/release                        flush all withheld receipts
+  POST /control/ping/hold  {"enabled": bool}   arm: capture the next PING ACK
+                                               (other frames keep flowing)
+  POST /control/ping/release                   release all held PING ACKs
+  POST /control/ping/release-one               release one held PING ACK
   POST /control/goaway     {"last_stream_id": int|null}
         send GOAWAY once per live connection; default last_stream_id is the
         highest stream id fully processed on that connection so far.
@@ -30,11 +34,37 @@ import h2.config
 import h2.connection
 import h2.events
 import h2.exceptions
-from hyperframe.frame import GoAwayFrame
-from fastapi import FastAPI
+from hyperframe.frame import Frame, GoAwayFrame, PingFrame
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 log = logging.getLogger("receiver")
+
+
+def split_ping_acks(data: bytes) -> tuple[bytes, list[bytes]]:
+    """Peel PING ACK frames out of an outgoing byte chunk.
+
+    h2 acknowledges PINGs automatically and queues the ACK in its send
+    buffer.  The drill needs to hold that one frame back without disturbing
+    any of the other frames (receipt headers/data, WINDOW_UPDATE, ...), so
+    the serialized chunks are split frame by frame here.
+    """
+    if not data:
+        return b"", []
+    out = bytearray()
+    acks: list[bytes] = []
+    view = memoryview(data)
+    offset = 0
+    while offset < len(view):
+        frame, length = Frame.parse_frame_header(view[offset:offset + 9])
+        total = 9 + length
+        raw = bytes(view[offset:offset + total])
+        if isinstance(frame, PingFrame) and "ACK" in frame.flags:
+            acks.append(raw)
+        else:
+            out.extend(raw)
+        offset += total
+    return bytes(out), acks
 
 
 @dataclass(eq=False)
@@ -64,6 +94,15 @@ class ArchiveReceiver:
         self.connections: set[ConnState] = set()
         self._queue: asyncio.Queue = asyncio.Queue()
         self._worker_task: asyncio.Task | None = None
+
+        # PING ACK drill: when armed, capture the next PING ACK (mode "next")
+        # or every PING ACK (mode "all"); captured ACKs are held until
+        # released one at a time or all at once.
+        self.hold_ping_ack = False
+        self.hold_ping_mode = "next"
+        self.held_ping_acks: list[tuple[ConnState, bytes]] = []
+        self.ping_acks_held_total = 0
+        self.ping_acks_released_total = 0
 
     # ------------------------------------------------------------------ util
     def _record_archive(self, doc_id: str, body: bytes) -> dict:
@@ -129,7 +168,7 @@ class ArchiveReceiver:
                     ("content-length", str(len(receipt))),
                 ], end_stream=False)
                 state.conn.send_data(stream_id, receipt, end_stream=True)
-                state.writer.write(state.conn.data_to_send())
+                self._write_out(state, state.conn.data_to_send())
                 await state.writer.drain()
         except (ConnectionError, RuntimeError, h2.exceptions.H2Error) as exc:
             log.warning("[%s] receipt send failed stream=%d: %s",
@@ -158,7 +197,7 @@ class ArchiveReceiver:
                         self._on_event(state, event)
                     out = conn.data_to_send()
                     if out:
-                        writer.write(out)
+                        self._write_out(state, out)
                         await writer.drain()
         except (ConnectionError, asyncio.IncompleteReadError):
             pass
@@ -176,6 +215,26 @@ class ArchiveReceiver:
             except ConnectionError:
                 pass
             log.info("[%s] connection closed %s", self.name, state.label())
+
+    def _write_out(self, state: ConnState, data: bytes):
+        """Write h2 output, intercepting PING ACKs when the drill is armed.
+
+        Everything else in `data` goes out unchanged immediately.
+        """
+        if not self.hold_ping_ack:
+            state.writer.write(data)
+            return
+        rest, acks = split_ping_acks(data)
+        if rest:
+            state.writer.write(rest)
+        for ack in acks:
+            # A PING ACK is a connection-level frame, so delaying it does
+            # not hold up receipts or any stream frames.
+            self.held_ping_acks.append((state, ack))
+            self.ping_acks_held_total += 1
+            if self.hold_ping_mode == "next":
+                self.hold_ping_ack = False
+            log.info("[%s] PING ACK held (%d bytes)", self.name, len(ack))
 
     def _on_event(self, state: ConnState, event):
         sid = getattr(event, "stream_id", None)
@@ -209,12 +268,49 @@ class ArchiveReceiver:
                 (":status", "404"), ("content-length", str(len(body)))],
                 end_stream=False)
             state.conn.send_data(stream_id, body, end_stream=True)
-            state.writer.write(state.conn.data_to_send())
+            self._write_out(state, state.conn.data_to_send())
             await state.writer.drain()
 
     # --------------------------------------------------------- drill controls
     async def set_withhold(self, enabled: bool):
         self.withhold = enabled
+
+    # ------------------------------------------------------- ping-ack drill
+    async def set_hold_ping_ack(self, enabled: bool, mode: str = "next"):
+        """Arm/disarm capturing PING ACKs ("next" one or "all")."""
+        if mode not in ("next", "all"):
+            raise ValueError("mode must be 'next' or 'all'")
+        self.hold_ping_mode = mode
+        self.hold_ping_ack = enabled
+
+    def _release_ping_ack(self, state: ConnState, raw: bytes) -> bool:
+        if state.closed:
+            return False
+        try:
+            state.writer.write(raw)
+            return True
+        except (ConnectionError, RuntimeError):
+            return False
+
+    async def release_ping_ack_one(self) -> int:
+        """Release one held PING ACK, oldest first; returns 1 or 0."""
+        while self.held_ping_acks:
+            state, raw = self.held_ping_acks.pop(0)
+            if state.closed:
+                continue
+            async with state.lock:
+                ok = self._release_ping_ack(state, raw)
+            if ok:
+                self.ping_acks_released_total += 1
+                log.info("[%s] held PING ACK released", self.name)
+                return 1
+        return 0
+
+    async def release_ping_acks(self) -> int:
+        n = 0
+        while await self.release_ping_ack_one():
+            n += 1
+        return n
 
     async def release_receipts(self) -> int:
         pending, self.pending_receipts = self.pending_receipts, []
@@ -247,7 +343,7 @@ class ArchiveReceiver:
                     state.writer.write(frame.serialize())
                     out = state.conn.data_to_send()
                     if out:
-                        state.writer.write(out)
+                        self._write_out(state, out)
                     await state.writer.drain()
                 results[state.label()] = last
                 log.info("[%s] GOAWAY sent last_stream_id=%d", self.name, last)
@@ -270,6 +366,11 @@ class ArchiveReceiver:
         self.archives.clear()
         self.pending_receipts.clear()
         self.withhold = False
+        self.hold_ping_ack = False
+        self.hold_ping_mode = "next"
+        self.held_ping_acks.clear()
+        self.ping_acks_held_total = 0
+        self.ping_acks_released_total = 0
         for state in list(self.connections):
             state.max_processed = 0
             state.goaway_last = None
@@ -282,6 +383,12 @@ class ArchiveReceiver:
             "connections": len(self.connections),
             "max_processed_stream": max(
                 (s.max_processed for s in self.connections), default=0),
+            "ping_ack_drill": {
+                "armed": self.hold_ping_ack,
+                "held": len(self.held_ping_acks),
+                "held_total": self.ping_acks_held_total,
+                "released_total": self.ping_acks_released_total,
+            },
             "packages": self.archives,
         }
 
@@ -293,6 +400,11 @@ class WithholdIn(BaseModel):
 
 class GoawayIn(BaseModel):
     last_stream_id: int | None = None
+
+
+class PingHoldIn(BaseModel):
+    enabled: bool
+    mode: str = "next"   # "next" (default) or "all"
 
 
 def make_control_app(receiver: ArchiveReceiver) -> FastAPI:
@@ -307,6 +419,28 @@ def make_control_app(receiver: ArchiveReceiver) -> FastAPI:
     @app.post("/control/release")
     async def release():
         return {"released": await receiver.release_receipts()}
+
+    @app.post("/control/ping/hold")
+    async def ping_hold(body: PingHoldIn):
+        """Arm (enabled=true) / disarm capturing PING ACKs."""
+        try:
+            await receiver.set_hold_ping_ack(body.enabled, body.mode)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        return {"hold_ping_ack": receiver.hold_ping_ack,
+                "mode": receiver.hold_ping_mode,
+                "held": len(receiver.held_ping_acks)}
+
+    @app.post("/control/ping/release")
+    async def ping_release():
+        """Release all held PING ACKs."""
+        return {"released": await receiver.release_ping_acks()}
+
+    @app.post("/control/ping/release-one")
+    async def ping_release_one():
+        """Release exactly one held PING ACK (oldest first)."""
+        return {"released": await receiver.release_ping_ack_one(),
+                "held": len(receiver.held_ping_acks)}
 
     @app.post("/control/goaway")
     async def goaway(body: GoawayIn | None = None):
